@@ -1,0 +1,6 @@
+# Windows checkouts default to core.autocrlf=true, which rewrites the Docker
+# entrypoint with CRLF line endings. The shebang then carries a trailing \r and
+# the container dies on "exec /usr/local/bin/ccr-docker-entrypoint: no such file
+# or directory", so anything copied into a Linux image has to stay LF.
+*.sh text eol=lf
+Dockerfile text eol=lf
