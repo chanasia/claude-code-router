@@ -71,6 +71,14 @@ try {
   assert.equal(bridge.status, 200);
   assert.match(await bridge.text(), /getProviderPresets/);
 
+  // Nginx serves the SPA shell for unknown paths, so a missing worker bundle
+  // reaches the browser as HTML and every request log body stalls on "Loading
+  // body..." behind a worker load error instead of failing the build.
+  const logBodyWorker = await fetch(`${baseUrl}/assets/log-body.worker.js`);
+  assert.equal(logBodyWorker.status, 200);
+  assert.match(logBodyWorker.headers.get("content-type") ?? "", /javascript/);
+  assert.match(await logBodyWorker.text(), /format-result/);
+
   await waitFor(async () => {
     const response = await rpc(baseUrl, "getAppInfo", token).catch(() => undefined);
     return response?.status === 200;
