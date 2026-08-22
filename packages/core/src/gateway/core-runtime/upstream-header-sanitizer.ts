@@ -1,3 +1,4 @@
+import { createAnthropicImageRestoreHook } from "@ccr/core/gateway/core-runtime/anthropic-image-restore";
 import { applyResponsesSessionAffinity } from "@ccr/core/gateway/core-runtime/responses-session-affinity";
 import type { ResponsesSessionAffinityInput } from "@ccr/core/gateway/core-runtime/responses-session-affinity";
 
@@ -185,6 +186,11 @@ function joinUrlPath(base: string, remainder: string): string {
   return `${base}/${normalizedRemainder}`;
 }
 
+/**
+ * The single plugin module CCR loads into the core gateway process. Hooks are
+ * appended, never reordered: the header sanitizer stays first so it keeps
+ * owning the provider header and URL boundary.
+ */
 export function createGatewayPlugin() {
   return {
     providerHooks: [{
@@ -207,6 +213,6 @@ export function createGatewayPlugin() {
           value: applyResponsesSessionAffinity(input)
         };
       }
-    }]
+    }, createAnthropicImageRestoreHook()]
   };
 }

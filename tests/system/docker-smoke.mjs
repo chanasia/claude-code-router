@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { createServer } from "node:http";
 import net from "node:net";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -13,15 +14,19 @@ const testId = randomUUID().slice(0, 8);
 const containerName = `ccr-docker-smoke-${testId}`;
 const volumeName = `ccr-docker-smoke-${testId}`;
 const startupTimeoutMs = 45_000;
+const gatewayApiKey = `gateway-${testId}`;
+const redPng = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
 
 let containerStarted = false;
 let volumeCreated = false;
+let providerStub;
 
 try {
   if (process.env.CCR_DOCKER_TEST_SKIP_BUILD !== "1") {
     run("docker", ["build", "-t", imageName, "."], { cwd: projectRoot });
   }
 
+  providerStub = await startProviderStub();
   const hostPort = await findAvailablePort();
   run("docker", ["volume", "create", volumeName]);
   volumeCreated = true;
@@ -32,6 +37,8 @@ try {
     "-d",
     "--name",
     containerName,
+    "--add-host",
+    "host.docker.internal:host-gateway",
     "-p",
     `${hostPort}:8080`,
     "-e",
@@ -171,14 +178,121 @@ try {
   assert.equal(configStorage.gatewayConfigJson, false);
   assert.equal(configStorage.gatewayRuntimeJson, false);
 
+  await assertImagesReachChatCompletionsProvider(baseUrl);
+
   console.log(`Docker smoke test passed for ${imageName} on ${baseUrl}`);
 } finally {
+  providerStub?.close();
   if (containerStarted) {
     run("docker", ["rm", "-f", containerName], { allowFailure: true });
   }
   if (volumeCreated) {
     run("docker", ["volume", "rm", "-f", volumeName], { allowFailure: true });
   }
+}
+
+/**
+ * The core gateway translates Anthropic content through a standard shape that
+ * has no image variant, so images reach an OpenAI chat/completions provider
+ * only because a CCR provider hook re-attaches them. Routing a real request
+ * through a stub provider is the only way to catch a gateway upgrade that moves
+ * the translation out from under that hook.
+ */
+async function assertImagesReachChatCompletionsProvider(baseUrl) {
+  const savedKeys = await rpc(baseUrl, "saveApiKeys", token, [[{
+    createdAt: new Date().toISOString(),
+    id: `smoke-${testId}`,
+    key: gatewayApiKey,
+    name: "docker smoke"
+  }]]);
+  assert.equal((await savedKeys.json()).ok, true);
+
+  // Read the config back so saving providers does not restore the API key list
+  // that was in place before the key above was added.
+  const currentConfig = (await (await rpc(baseUrl, "getConfig", token)).json()).value;
+  const providerBaseUrl = `http://host.docker.internal:${providerStub.port}/v1`;
+  const savedConfig = await rpc(baseUrl, "saveConfig", token, [{
+    ...currentConfig,
+    Providers: [{
+      apiKey: "stub-key",
+      baseUrl: providerBaseUrl,
+      capabilities: [{ baseUrl: providerBaseUrl, source: "preset", type: "openai_chat_completions" }],
+      models: ["stub-model"],
+      name: "stub",
+      type: "openai_chat_completions"
+    }],
+    preferredProvider: "stub"
+  }, { applyProfile: false }]);
+  assert.equal((await savedConfig.json()).ok, true);
+
+  assert.equal((await (await rpc(baseUrl, "startGateway", token)).json()).ok, true);
+  await waitFor(async () => (await fetch(`${baseUrl}/health`).catch(() => undefined))?.status === 200, "stub provider gateway");
+
+  const withImage = await anthropicMessages(baseUrl, [{
+    role: "user",
+    content: [
+      { type: "image", source: { type: "base64", media_type: "image/png", data: redPng } },
+      { type: "text", text: "What color is this image?" }
+    ]
+  }]);
+  assert.equal(withImage, 200);
+  assert.deepEqual(providerStub.lastRequest()?.messages?.at(-1)?.content, [
+    { type: "text", text: "What color is this image?" },
+    { type: "image_url", image_url: { url: `data:image/png;base64,${redPng}` } }
+  ]);
+
+  const textOnly = await anthropicMessages(baseUrl, [{ role: "user", content: [{ type: "text", text: "Hello there." }] }]);
+  assert.equal(textOnly, 200);
+  assert.equal(
+    providerStub.lastRequest()?.messages?.at(-1)?.content,
+    "Hello there.",
+    "text-only turns must keep the string content the gateway builds"
+  );
+}
+
+async function anthropicMessages(baseUrl, messages) {
+  const response = await fetch(`${baseUrl}/v1/messages`, {
+    body: JSON.stringify({ max_tokens: 64, messages, model: "stub,stub-model" }),
+    headers: {
+      "anthropic-version": "2023-06-01",
+      "content-type": "application/json",
+      "x-api-key": gatewayApiKey
+    },
+    method: "POST"
+  });
+  return response.status;
+}
+
+async function startProviderStub() {
+  const requests = [];
+  const server = createServer((request, response) => {
+    const chunks = [];
+    request.on("data", (chunk) => chunks.push(chunk));
+    request.on("end", () => {
+      try {
+        requests.push(JSON.parse(Buffer.concat(chunks).toString("utf8")));
+      } catch {
+        requests.push(undefined);
+      }
+      response.writeHead(200, { "content-type": "application/json" });
+      response.end(JSON.stringify({
+        choices: [{ finish_reason: "stop", index: 0, message: { content: "red", role: "assistant" } }],
+        created: 0,
+        id: "chatcmpl-smoke",
+        model: "stub-model",
+        object: "chat.completion",
+        usage: { completion_tokens: 1, prompt_tokens: 1, total_tokens: 2 }
+      }));
+    });
+  });
+
+  const port = await findAvailablePort();
+  await new Promise((resolve) => server.listen(port, "0.0.0.0", resolve));
+  return {
+    close: () => server.close(),
+    lastRequest: () => requests.at(-1),
+    port
+  };
 }
 
 function seedLegacyDockerConfig(volume) {
